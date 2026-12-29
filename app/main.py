@@ -10,6 +10,7 @@ Only download your own videos or videos you have permission to download.
 """
 import base64
 import binascii
+import contextlib
 import os
 import re
 import shutil
@@ -67,18 +68,22 @@ def check_url(url: str) -> str:
 #   YT_COOKIES_B64   base64 of the whole cookies.txt (Render env var)
 #   YT_COOKIES_FILE  path to a cookies.txt (e.g. a Render Secret File)
 # Never commit cookies to git — they are a login session.
-_COOKIEFILE: str | None = None
-_COOKIEFILE_RESOLVED = False
+#
+# Cookie rotation: YouTube rotates session cookies and yt-dlp rewrites the
+# cookiefile it is given. Sharing one file across concurrent requests (or
+# reusing a copy yt-dlp already rotated) can leave it half-written/stale,
+# which surfaces as "The page needs to be reloaded". So keep only the
+# original bytes in memory and hand every attempt its own fresh private
+# copy, deleted afterwards.
+_COOKIE_DATA: bytes | None = None
+_COOKIE_DATA_RESOLVED = False
 
 
-def cookiefile() -> str | None:
-    """Materialise cookies into a private writable temp file (yt-dlp
-    rewrites the cookiefile, so the source must not be used in place).
-    Returns the path, or None when no cookies are configured."""
-    global _COOKIEFILE, _COOKIEFILE_RESOLVED
-    if _COOKIEFILE_RESOLVED:
-        return _COOKIEFILE
-    _COOKIEFILE_RESOLVED = True
+def cookie_data() -> bytes | None:
+    global _COOKIE_DATA, _COOKIE_DATA_RESOLVED
+    if _COOKIE_DATA_RESOLVED:
+        return _COOKIE_DATA
+    _COOKIE_DATA_RESOLVED = True
     data: bytes | None = None
     b64 = os.environ.get("YT_COOKIES_B64", "").strip()
     if b64:
@@ -90,8 +95,17 @@ def cookiefile() -> str | None:
         src = os.environ.get("YT_COOKIES_FILE", "").strip()
         if src and Path(src).is_file():
             data = Path(src).read_bytes()
+    _COOKIE_DATA = data or None
+    return _COOKIE_DATA
+
+
+@contextlib.contextmanager
+def fresh_cookiefile():
+    """Yield a fresh private cookiefile copy for one yt-dlp attempt."""
+    data = cookie_data()
     if not data:
-        return None
+        yield None
+        return
     fd, path = tempfile.mkstemp(prefix="yt-cookies-", suffix=".txt")
     try:
         os.fchmod(fd, 0o600)
@@ -99,24 +113,76 @@ def cookiefile() -> str | None:
             fh.write(data)
     except Exception:
         Path(path).unlink(missing_ok=True)
-        return None
-    _COOKIEFILE = path
-    return path
+        yield None
+        return
+    try:
+        yield path
+    finally:
+        Path(path).unlink(missing_ok=True)
 
 
-def base_opts() -> dict:
+# YouTube sometimes answers one player client with "The page needs to be
+# reloaded" / a bot check while another client works. Retry YouTube URLs
+# through alternate player clients, each with a fresh cookie copy.
+# None = yt-dlp defaults (tried first, unchanged behaviour).
+_YT_CLIENT_ATTEMPTS: list[list[str] | None] = [
+    None,
+    ["android", "ios", "web"],
+    ["ios", "mweb", "web"],
+    ["tv", "web_safari", "android_vr"],
+    ["web"],
+]
+
+_RETRYABLE_HINTS = (
+    "page needs to be reloaded",
+    "sign in to confirm",
+    "not a bot",
+    "requested format is not available",
+    "unable to extract",
+    "failed to extract",
+    "http error 403",
+    "http error 429",
+    "player response",
+    "this video is unavailable",
+)
+
+
+def is_youtube(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host == "youtu.be" or host.endswith(
+        ("youtube.com", "youtube-nocookie.com"))
+
+
+def client_attempts(url: str) -> list[list[str] | None]:
+    return _YT_CLIENT_ATTEMPTS if is_youtube(url) else [None]
+
+
+def is_retryable(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(hint in msg for hint in _RETRYABLE_HINTS)
+
+
+@contextlib.contextmanager
+def attempt_opts(player_clients: list[str] | None, extra: dict | None = None):
+    """yt-dlp opts for one attempt: fresh cookies + optional player clients."""
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 30,
         "retries": 3,
+        "extractor_retries": 3,
+        "fragment_retries": 3,
         "max_filesize": MAX_FILE_MB * 1024 * 1024,
     }
-    cf = cookiefile()
-    if cf:
-        opts["cookiefile"] = cf
-    return opts
+    if player_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
+    if extra:
+        opts.update(extra)
+    with fresh_cookiefile() as cf:
+        if cf:
+            opts["cookiefile"] = cf
+        yield opts
 
 
 def format_selector(quality: str) -> str:
@@ -138,17 +204,43 @@ def format_selector(quality: str) -> str:
 def health():
     return {"ok": True, "service": "y-downloader-backend",
             "yt_dlp": yt_dlp.version.__version__,
-            "cookies": cookiefile() is not None}
+            "cookies": cookie_data() is not None}
+
+
+def error_hint(msg: str) -> str:
+    low = msg.lower()
+    if "page needs to be reloaded" in low:
+        return (" YouTube কুকি/সেশন ঘুরিয়ে দিয়েছে (cookie rotation) — "
+                "সব player client দিয়ে চেষ্টা করা হয়েছে; তবু হলে নতুন করে "
+                "cookies.txt export করে YT_COOKIES_B64 আপডেট করুন।")
+    if "sign in to confirm" in low or "bot" in low:
+        return (" YouTube সার্ভারের IP ব্লক করেছে (bot check) — "
+                "কুকি বসানো না থাকলে YT_COOKIES_B64 বসান, "
+                "বসানো থাকলে কুকির মেয়াদ শেষ হতে পারে, নতুন কুকি দিন।")
+    return ""
 
 
 @app.get("/api/info")
 def info(url: str = Query(...)):
     url = check_url(url)
-    try:
-        with yt_dlp.YoutubeDL({**base_opts(), "skip_download": True}) as ydl:
-            data = ydl.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as e:
-        raise HTTPException(502, f"তথ্য পাওয়া যায়নি / Could not fetch info: {str(e)[:300]}")
+    attempts = client_attempts(url)
+    data = None
+    last_exc: Exception | None = None
+    for i, clients in enumerate(attempts):
+        try:
+            with attempt_opts(clients, {"skip_download": True}) as opts:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    data = ydl.extract_info(url, download=False)
+            break
+        except yt_dlp.utils.DownloadError as e:
+            last_exc = e
+            if i == len(attempts) - 1 or not is_retryable(e):
+                break
+    if data is None:
+        msg = str(last_exc) if last_exc else "unknown error"
+        raise HTTPException(
+            502, f"তথ্য পাওয়া যায়নি / Could not fetch info: {msg[:300]}"
+                 f"{error_hint(msg)}")
     if data.get("_type") == "playlist" and data.get("entries"):
         data = data["entries"][0]
     heights = sorted({f["height"] for f in data.get("formats", [])
@@ -171,53 +263,66 @@ def download(url: str = Query(...), quality: str = Query("best")):
     if quality not in ("best", "1080", "720", "480", "mp3"):
         raise HTTPException(400, "quality হতে হবে best/1080/720/480/mp3")
 
-    tmpdir = tempfile.mkdtemp(prefix="ydl-")
-    opts = {
-        **base_opts(),
-        "format": format_selector(quality),
-        "outtmpl": str(Path(tmpdir) / "%(title).80s.%(ext)s"),
-        "merge_output_format": "mp4",
-        "windowsfilenames": True,
-    }
-    if quality == "mp3":
-        opts["postprocessors"] = [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
-            "preferredquality": "192",
-        }]
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            data = ydl.extract_info(url, download=True)
-            if data.get("_type") == "playlist" and data.get("entries"):
-                data = data["entries"][0]
-            filepath = Path(ydl.prepare_filename(data))
-            if quality == "mp3":
-                filepath = filepath.with_suffix(".mp3")
-            elif not filepath.exists():
-                # Merged output may have a different extension than predicted.
-                files = [p for p in Path(tmpdir).iterdir() if p.is_file()]
-                if not files:
-                    raise HTTPException(502, "ফাইল তৈরি হয়নি / No file produced")
-                filepath = max(files, key=lambda p: p.stat().st_size)
-    except HTTPException:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        raise
-    except yt_dlp.utils.DownloadError as e:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        msg = str(e)
-        hint = ""
-        if "Sign in to confirm" in msg or "bot" in msg.lower():
-            hint = (" YouTube সার্ভারের IP ব্লক করেছে (bot check) — "
-                    "কুকি বসানো না থাকলে YT_COOKIES_B64 বসান, "
-                    "বসানো থাকলে কুকির মেয়াদ শেষ হতে পারে, নতুন কুকি দিন।")
-        raise HTTPException(502, f"ডাউনলোড হয়নি / Download failed: {msg[:300]}{hint}")
-    except Exception as e:  # noqa: BLE001
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        raise HTTPException(500, f"সার্ভার সমস্যা / Server error: {str(e)[:300]}")
+    attempts = client_attempts(url)
+    tmpdir: str | None = None
+    filepath: Path | None = None
+    last_exc: Exception | None = None
+    for i, clients in enumerate(attempts):
+        # Fresh tmpdir + fresh cookie copy per attempt: a failed attempt's
+        # partial files / rotated cookies must not poison the next client.
+        tmpdir = tempfile.mkdtemp(prefix="ydl-")
+        extra = {
+            "format": format_selector(quality),
+            "outtmpl": str(Path(tmpdir) / "%(title).80s.%(ext)s"),
+            "merge_output_format": "mp4",
+            "windowsfilenames": True,
+        }
+        if quality == "mp3":
+            extra["postprocessors"] = [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }]
+        try:
+            with attempt_opts(clients, extra) as opts:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    data = ydl.extract_info(url, download=True)
+                    if data.get("_type") == "playlist" and data.get("entries"):
+                        data = data["entries"][0]
+                    filepath = Path(ydl.prepare_filename(data))
+                    if quality == "mp3":
+                        filepath = filepath.with_suffix(".mp3")
+                    elif not filepath.exists():
+                        # Merged output may have a different extension.
+                        files = [p for p in Path(tmpdir).iterdir() if p.is_file()]
+                        if not files:
+                            raise HTTPException(
+                                502, "ফাইল তৈরি হয়নি / No file produced")
+                        filepath = max(files, key=lambda p: p.stat().st_size)
+            break
+        except HTTPException:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
+        except yt_dlp.utils.DownloadError as e:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            tmpdir, filepath, last_exc = None, None, e
+            if i == len(attempts) - 1 or not is_retryable(e):
+                msg = str(e)
+                raise HTTPException(
+                    502, f"ডাউনলোড হয়নি / Download failed: {msg[:300]}"
+                         f"{error_hint(msg)}")
+        except Exception as e:  # noqa: BLE001
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise HTTPException(
+                500, f"সার্ভার সমস্যা / Server error: {str(e)[:300]}")
 
-    if not filepath.exists() or filepath.stat().st_size == 0:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        raise HTTPException(502, "ফাইল পাওয়া যায়নি / File not found after download")
+    if (tmpdir is None or filepath is None or not filepath.exists()
+            or filepath.stat().st_size == 0):
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        msg = str(last_exc) if last_exc else "ফাইল পাওয়া যায়নি / File not found"
+        raise HTTPException(502, f"ডাউনলোড হয়নি / Download failed: {msg[:300]}"
+                                 f"{error_hint(msg)}")
 
     safe_name = re.sub(r'[\\/:*?"<>|]+', " ", filepath.name).strip() or "y-downloader.mp4"
     media = "audio/mpeg" if quality == "mp3" else "video/mp4"
