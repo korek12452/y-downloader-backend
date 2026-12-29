@@ -10,6 +10,10 @@ services:
         value: "1"
       - key: MAX_FILE_MB
         value: "500"
+      # YouTube cookies.txt, base64-encoded. Set the value in the Render
+      # dashboard (Environment) — never commit the real value to git.
+      - key: YT_COOKIES_B64
+        sync: false
       # Optional: lock CORS to your Netlify site, e.g.
       # - key: CORS_ORIGINS
       #   value: https://fabulous-twilight-9d35b7.netlify.app

@@ -31,6 +31,30 @@ Netlify-তে yt-dlp চলে না, তাই YouTube ডাউনলোড�
   `window.YDL_BACKEND_URL = "https://y-downloader-backend.onrender.com";`
   বসিয়ে আবার Netlify-তে ডিপ্লয় করুন — তখন সবার জন্যই কাজ করবে।
 
+## YouTube কুকি বসানো (bot check এড়াতে)
+
+Render-এর IP ডেটাসেন্টারের বলে YouTube প্রায়ই
+"Sign in to confirm you're not a bot" বলে আটকে দেয়। আলাদা খালি Google
+অ্যাকাউন্টের cookies.txt বসালে সাধারণত ঠিক হয়ে যায়।
+
+1. কম্পিউটারে Chrome-এ আলাদা অ্যাকাউন্ট দিয়ে youtube.com-এ লগইন করুন,
+   "Get cookies.txt LOCALLY" এক্সটেনশন দিয়ে Export করে cookies.txt নামান।
+2. ফাইলটা base64 করুন:
+   - Linux/Mac: `base64 -w0 cookies.txt`
+   - Windows PowerShell:
+     `[Convert]::ToBase64String([IO.File]::ReadAllBytes("cookies.txt"))`
+3. Render ড্যাশবোর্ডে সার্ভিস → **Environment** → **Add Environment
+   Variable**: Key `YT_COOKIES_B64`, Value ওই base64 লেখাটা → Save।
+   সার্ভিস নিজে থেকে আবার ডিপ্লয় হবে।
+4. সার্ভারের লিংক খুলে দেখুন — `"cookies":true` দেখালে কুকি বসেছে।
+
+বিকল্প: Render-এর **Secret Files**-এ cookies.txt তুলে Environment-এ
+`YT_COOKIES_FILE=/etc/secrets/cookies.txt` বসানো যায়।
+
+> ⚠️ কুকি মানে লগইনের চাবি — GitHub-এ কখনো তুলবেন না, মূল চ্যানেলের
+> অ্যাকাউন্টের কুকি দেবেন না। কুকির মেয়াদ শেষ হলে (কয়েক সপ্তাহ/মাস)
+> আবার Export করে নতুনটা বসাতে হবে।
+
 ## সৎ সতর্কতা
 
 - **ফ্রি প্ল্যান ঘুমায়:** ১৫ মিনিট ব্যবহার না হলে সার্ভার ঘুমিয়ে যায়;
