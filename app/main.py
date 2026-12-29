@@ -8,6 +8,8 @@ Endpoints:
 
 Only download your own videos or videos you have permission to download.
 """
+import base64
+import binascii
 import os
 import re
 import shutil
@@ -59,8 +61,51 @@ def check_url(url: str) -> str:
     return url
 
 
+# YouTube cookies (optional): datacenter IPs (Render) often hit YouTube's
+# "Sign in to confirm you're not a bot" check. Supplying a cookies.txt from
+# a spare logged-in account usually fixes it. Two ways, checked in order:
+#   YT_COOKIES_B64   base64 of the whole cookies.txt (Render env var)
+#   YT_COOKIES_FILE  path to a cookies.txt (e.g. a Render Secret File)
+# Never commit cookies to git — they are a login session.
+_COOKIEFILE: str | None = None
+_COOKIEFILE_RESOLVED = False
+
+
+def cookiefile() -> str | None:
+    """Materialise cookies into a private writable temp file (yt-dlp
+    rewrites the cookiefile, so the source must not be used in place).
+    Returns the path, or None when no cookies are configured."""
+    global _COOKIEFILE, _COOKIEFILE_RESOLVED
+    if _COOKIEFILE_RESOLVED:
+        return _COOKIEFILE
+    _COOKIEFILE_RESOLVED = True
+    data: bytes | None = None
+    b64 = os.environ.get("YT_COOKIES_B64", "").strip()
+    if b64:
+        try:
+            data = base64.b64decode("".join(b64.split()), validate=True)
+        except (binascii.Error, ValueError):
+            data = None  # bad value: run without cookies, health shows it
+    if data is None:
+        src = os.environ.get("YT_COOKIES_FILE", "").strip()
+        if src and Path(src).is_file():
+            data = Path(src).read_bytes()
+    if not data:
+        return None
+    fd, path = tempfile.mkstemp(prefix="yt-cookies-", suffix=".txt")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    except Exception:
+        Path(path).unlink(missing_ok=True)
+        return None
+    _COOKIEFILE = path
+    return path
+
+
 def base_opts() -> dict:
-    return {
+    opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
@@ -68,6 +113,10 @@ def base_opts() -> dict:
         "retries": 3,
         "max_filesize": MAX_FILE_MB * 1024 * 1024,
     }
+    cf = cookiefile()
+    if cf:
+        opts["cookiefile"] = cf
+    return opts
 
 
 def format_selector(quality: str) -> str:
@@ -88,7 +137,8 @@ def format_selector(quality: str) -> str:
 @app.get("/")
 def health():
     return {"ok": True, "service": "y-downloader-backend",
-            "yt_dlp": yt_dlp.version.__version__}
+            "yt_dlp": yt_dlp.version.__version__,
+            "cookies": cookiefile() is not None}
 
 
 @app.get("/api/info")
@@ -158,7 +208,8 @@ def download(url: str = Query(...), quality: str = Query("best")):
         hint = ""
         if "Sign in to confirm" in msg or "bot" in msg.lower():
             hint = (" YouTube সার্ভারের IP ব্লক করেছে (bot check) — "
-                    "কিছুক্ষণ পরে আবার চেষ্টা করুন।")
+                    "কুকি বসানো না থাকলে YT_COOKIES_B64 বসান, "
+                    "বসানো থাকলে কুকির মেয়াদ শেষ হতে পারে, নতুন কুকি দিন।")
         raise HTTPException(502, f"ডাউনলোড হয়নি / Download failed: {msg[:300]}{hint}")
     except Exception as e:  # noqa: BLE001
         shutil.rmtree(tmpdir, ignore_errors=True)
