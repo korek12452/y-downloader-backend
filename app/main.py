@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import tempfile
+import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -157,13 +158,34 @@ def client_attempts(url: str) -> list[list[str] | None]:
     return _YT_CLIENT_ATTEMPTS if is_youtube(url) else [None]
 
 
+# PO Token provider (bgutil): a localhost sidecar in the same container
+# (see Dockerfile/start.sh) that generates proof-of-origin tokens so
+# yt-dlp traffic looks more legitimate. It does NOT guarantee bypassing
+# IP-based bot checks — cookies may still be needed on datacenter IPs.
+# POT_PROVIDER_URL="" disables it; default matches start.sh.
+POT_PROVIDER_URL = os.environ.get(
+    "POT_PROVIDER_URL", "http://127.0.0.1:4416").strip().rstrip("/")
+
+
+def pot_provider_up() -> bool:
+    if not POT_PROVIDER_URL:
+        return False
+    try:
+        with urllib.request.urlopen(
+                f"{POT_PROVIDER_URL}/ping", timeout=1) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def is_retryable(exc: Exception) -> bool:
     msg = str(exc).lower()
     return any(hint in msg for hint in _RETRYABLE_HINTS)
 
 
 @contextlib.contextmanager
-def attempt_opts(player_clients: list[str] | None, extra: dict | None = None):
+def attempt_opts(player_clients: list[str] | None, extra: dict | None = None,
+                 youtube: bool = False):
     """yt-dlp opts for one attempt: fresh cookies + optional player clients."""
     opts = {
         "quiet": True,
@@ -175,8 +197,15 @@ def attempt_opts(player_clients: list[str] | None, extra: dict | None = None):
         "fragment_retries": 3,
         "max_filesize": MAX_FILE_MB * 1024 * 1024,
     }
+    extractor_args: dict = {}
     if player_clients:
-        opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
+        extractor_args["youtube"] = {"player_client": player_clients}
+    if youtube and POT_PROVIDER_URL:
+        # bgutil plugin reads the provider URL from this extractor arg.
+        extractor_args["youtubepot-bgutilhttp"] = {
+            "base_url": [POT_PROVIDER_URL]}
+    if extractor_args:
+        opts["extractor_args"] = extractor_args
     if extra:
         opts.update(extra)
     with fresh_cookiefile() as cf:
@@ -204,7 +233,8 @@ def format_selector(quality: str) -> str:
 def health():
     return {"ok": True, "service": "y-downloader-backend",
             "yt_dlp": yt_dlp.version.__version__,
-            "cookies": cookie_data() is not None}
+            "cookies": cookie_data() is not None,
+            "pot_provider": pot_provider_up()}
 
 
 def error_hint(msg: str) -> str:
@@ -228,7 +258,8 @@ def info(url: str = Query(...)):
     last_exc: Exception | None = None
     for i, clients in enumerate(attempts):
         try:
-            with attempt_opts(clients, {"skip_download": True}) as opts:
+            with attempt_opts(clients, {"skip_download": True},
+                              youtube=is_youtube(url)) as opts:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     data = ydl.extract_info(url, download=False)
             break
@@ -284,7 +315,8 @@ def download(url: str = Query(...), quality: str = Query("best")):
                 "preferredquality": "192",
             }]
         try:
-            with attempt_opts(clients, extra) as opts:
+            with attempt_opts(clients, extra,
+                              youtube=is_youtube(url)) as opts:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     data = ydl.extract_info(url, download=True)
                     if data.get("_type") == "playlist" and data.get("entries"):
