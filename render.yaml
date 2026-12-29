@@ -14,6 +14,10 @@ services:
       # dashboard (Environment) — never commit the real value to git.
       - key: YT_COOKIES_B64
         sync: false
+      # PO-token provider sidecar (bgutil) runs inside this same container
+      # on 127.0.0.1:4416 — no second service needed. Set to "" to disable.
+      - key: POT_PROVIDER_URL
+        value: http://127.0.0.1:4416
       # Optional: lock CORS to your Netlify site, e.g.
       # - key: CORS_ORIGINS
       #   value: https://fabulous-twilight-9d35b7.netlify.app
