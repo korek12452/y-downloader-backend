@@ -1,0 +1,15 @@
+# Render Blueprint — https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: y-downloader-backend
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: MAX_FILE_MB
+        value: "500"
+      # Optional: lock CORS to your Netlify site, e.g.
+      # - key: CORS_ORIGINS
+      #   value: https://fabulous-twilight-9d35b7.netlify.app

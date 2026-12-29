@@ -1,0 +1,58 @@
+# Y Downloader Backend (YouTube ডাউনলোড সার্ভার)
+
+Netlify-তে yt-dlp চলে না, তাই YouTube ডাউনলোডের জন্য এই ছোট সার্ভারটা
+**Render-এর ফ্রি প্ল্যানে** বসাতে হবে। Y Downloader ওয়েব অ্যাপ তখন এই
+সার্ভার থেকে ভিডিও নামাবে।
+
+> শুধু নিজের বা অনুমতি পাওয়া ভিডিও ডাউনলোড করুন।
+
+## Render-এ বসানোর নিয়ম (ফ্রি)
+
+1. **GitHub-এ কোড তুলুন** — github.com-এ নতুন repository বানান
+   (যেমন `y-downloader-backend`), এই ফোল্ডারের সব ফাইল সেখানে upload করুন।
+   (GitHub অ্যাকাউন্ট না থাকলে ফ্রি খুলে নিন।)
+2. **Render-এ যান** — render.com → **Get Started** → GitHub দিয়ে লগইন করুন।
+3. **New +** → **Blueprint** → আপনার `y-downloader-backend` repository বেছে নিন।
+   Render নিজেই `render.yaml` পড়ে Docker সার্ভিস বানাবে।
+   - Blueprint না পেলে: **New +** → **Web Service** → repository বেছে নিন →
+     Runtime: **Docker**, Instance Type: **Free** → **Create Web Service**।
+4. ডিপ্লয় শেষ হতে কয়েক মিনিট লাগবে। শেষ হলে উপরে লিংক পাবেন, যেমন:
+   `https://y-downloader-backend.onrender.com`
+5. লিংকটা খুলে দেখুন — `{"ok":true,...}` দেখালে সার্ভার চলছে।
+
+## Y Downloader অ্যাপে সার্ভার যোগ করুন
+
+দুইভাবে করা যায়, যেকোনো একটা:
+
+- **সহজ:** Y Downloader অ্যাপ খুলুন → নিচে **"YouTube সার্ভার (Backend) সেটিং"**
+  খুলুন → Render-এর লিংক বসিয়ে **Save** চাপুন। ব্যস, এখন YouTube লিংক নামবে।
+  (এটা আপনার ব্রাউজারেই সেভ থাকে।)
+- **স্থায়ী:** Netlify প্যাকেজের `config.js` ফাইলে
+  `window.YDL_BACKEND_URL = "https://y-downloader-backend.onrender.com";`
+  বসিয়ে আবার Netlify-তে ডিপ্লয় করুন — তখন সবার জন্যই কাজ করবে।
+
+## সৎ সতর্কতা
+
+- **ফ্রি প্ল্যান ঘুমায়:** ১৫ মিনিট ব্যবহার না হলে সার্ভার ঘুমিয়ে যায়;
+  পরের প্রথম ডাউনলোড শুরু হতে ৩০–৬০ সেকেন্ড দেরি হতে পারে।
+- **YouTube ব্লক করতে পারে:** Render-এর IP ডেটাসেন্টারের, তাই মাঝে মাঝে
+  YouTube "Sign in to confirm you're not a bot" বলে আটকে দিতে পারে।
+  তখন কিছুক্ষণ পরে আবার চেষ্টা করুন; সব ভিডিও সবসময় নামবে এমন গ্যারান্টি নেই।
+- বড় ভিডিওতে সময় ও মেমরি বেশি লাগে; ফ্রি প্ল্যানে ছোট/মাঝারি ভিডিও ভালো চলে।
+  সর্বোচ্চ ফাইল সাইজ `MAX_FILE_MB` (ডিফল্ট 500) দিয়ে বদলানো যায়।
+
+## API
+
+| Endpoint | কাজ |
+|---|---|
+| `GET /` | সার্ভার চলছে কিনা |
+| `GET /api/info?url=<লিংক>` | ভিডিওর নাম, ছবি, দৈর্ঘ্য, কোয়ালিটি তালিকা |
+| `GET /api/download?url=<লিংক>&quality=best\|1080\|720\|480\|mp3` | ফাইল ডাউনলোড (streaming) |
+
+## নিজের কম্পিউটারে চালানো (টেস্ট)
+
+```bash
+pip install -r requirements.txt   # ffmpeg-ও লাগবে
+uvicorn app.main:app --port 8000
+# ব্রাউজারে: http://localhost:8000/
+```
